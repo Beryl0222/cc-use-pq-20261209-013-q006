@@ -1,12 +1,29 @@
-import { readCapture, type Capture, type Evidence } from "../station/ingest.js";
+import { readDeliveries, type Capture, type Evidence } from "../station/ingest.js";
 import { screen, type Sighting, type Screening } from "../station/eligibility.js";
 import type { NightPlan } from "../station/schema.js";
 import { exposure, jointExposure, type RegionExposure, type StationExposure } from "../analysis/exposure.js";
 import { reconcile, type Coincidence } from "../analysis/coincidences.js";
 
+/** One physical file. Repeating a station supplies another copy of its delivery. */
 export interface CaptureInput {
   station: string;
   path: string;
+}
+
+export interface DiagnosticEntry {
+  station: string;
+  faults: Capture["faults"];
+  repeats: number;
+  /** Present on per-copy lines of a multi-copy delivery. */
+  source?: string;
+}
+
+export interface ManifestCopy {
+  source: string;
+  bytes: number;
+  digest: string;
+  closeSeq: number | null;
+  complete: boolean;
 }
 
 export interface ManifestSource {
@@ -15,6 +32,9 @@ export interface ManifestSource {
   digest: string;
   closeSeq: number | null;
   complete: boolean;
+  /** True only when all copies describe the same delivery. */
+  sameDelivery: boolean;
+  copies: ManifestCopy[];
 }
 
 export interface NightReview {
@@ -33,7 +53,7 @@ export interface NightReview {
     isolated: number;
     needsReview: number;
   };
-  diagnostics: Pick<Capture, "station" | "faults" | "repeats">[];
+  diagnostics: DiagnosticEntry[];
 }
 
 export function sourceSummary(capture: Capture): ManifestSource {
@@ -43,6 +63,10 @@ export function sourceSummary(capture: Capture): ManifestSource {
     digest: capture.digest,
     closeSeq: capture.closeSeq,
     complete: capture.complete,
+    sameDelivery: capture.sameDelivery,
+    copies: capture.copies.map(({ source, bytes, digest, closeSeq, complete }) => ({
+      source, bytes, digest, closeSeq, complete,
+    })),
   };
 }
 
@@ -55,7 +79,7 @@ export function reviewNight(plan: NightPlan, captures: Capture[]): NightReview {
   const screens: Screening[] = [];
   const exposures: StationExposure[] = [];
   const sources: ManifestSource[] = [];
-  const diagnostics: NightReview["diagnostics"] = [];
+  const diagnostics: DiagnosticEntry[] = [];
   for (const station of plan.stations) {
     const capture = byStation.get(station.id);
     if (!capture) {
@@ -67,6 +91,13 @@ export function reviewNight(plan: NightPlan, captures: Capture[]): NightReview {
     screens.push(checked);
     exposures.push(exposure(capture, station, plan, checked.clock));
     diagnostics.push({ station: station.id, faults: capture.faults, repeats: capture.repeats });
+    // A single copy's faults above are already its own; for several copies,
+    // list each copy's reading separately so a bad copy stays locatable.
+    if (capture.copies.length > 1) {
+      for (const copy of capture.copies) {
+        diagnostics.push({ station: station.id, faults: copy.faults, repeats: copy.repeats, source: copy.source });
+      }
+    }
   }
   const sightings = screens.flatMap(report => report.sightings);
   const groups = reconcile(sightings, plan);
@@ -79,7 +110,7 @@ export function reviewNight(plan: NightPlan, captures: Capture[]): NightReview {
     screens,
     groups,
     exposure: { stations: exposures, regions: jointExposure(exposures) },
-    status: absentStations.length || sources.some(c => !c.complete) ? "partial" : "ready",
+    status: absentStations.length || sources.some(c => !c.complete || !c.sameDelivery) ? "partial" : "ready",
     counts: {
       eligible,
       held: sightings.length - eligible,
@@ -96,15 +127,23 @@ export async function loadNight(plan: NightPlan, inputs: CaptureInput[], chunkSi
     throw new Error("chunk size must be between one byte and one MiB");
   }
   const known = new Set(plan.stations.map(station => station.id));
-  const used = new Set<string>();
-  const captures: Capture[] = [];
+  const deliveries = new Map<string, { station: string; copies: { source: string; path: string }[] }>();
   for (const input of inputs) {
-    if (!known.has(input.station) || used.has(input.station)) {
-      throw new Error("unknown or duplicate source for station " + input.station);
+    if (!known.has(input.station)) {
+      throw new Error("unknown source for station " + input.station);
     }
-    used.add(input.station);
-    captures.push(await readCapture(input.path, input.station, plan, chunkSize));
+    const delivery = deliveries.get(input.station) ?? { station: input.station, copies: [] };
+    const source = input.path;
+    if (delivery.copies.some(copy => copy.source === source || copy.path === input.path)) {
+      throw new Error("duplicate copy " + source + " for station " + input.station);
+    }
+    delivery.copies.push({ source, path: input.path });
+    deliveries.set(input.station, delivery);
   }
+  // Copy order is a presentation detail: name each copy by its path and let
+  // the loader combine them symmetrically.
+  const ordered = [...deliveries.values()].sort((a, b) => a.station.localeCompare(b.station, "en"));
+  const captures = await readDeliveries(ordered, plan, chunkSize);
   return reviewNight(plan, captures);
 }
 
@@ -128,6 +167,11 @@ export function explain(review: NightReview, id: string): Explanation {
   const sighting = findSighting(review, id);
   const group = review.groups.find(row => row.members.includes(id)) ?? null;
   const evidence = [sighting.evidence.streak, ...sighting.evidence.sky, ...sighting.clock.evidence];
-  const unique = new Map(evidence.map(ref => [ref.station + "/" + ref.span.from, ref]));
-  return { sighting, group, evidence: [...unique.values()].sort((a, b) => a.span.from - b.span.from) };
+  const unique = new Map(evidence.map(ref => [ref.station + "/" + ref.source + "/" + ref.span.from, ref]));
+  return {
+    sighting, group,
+    evidence: [...unique.values()].sort(
+      (a, b) => a.source.localeCompare(b.source, "en") || a.span.from - b.span.from,
+    ),
+  };
 }

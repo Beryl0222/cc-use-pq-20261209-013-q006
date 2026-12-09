@@ -6,6 +6,8 @@ import test from "node:test";
 import { jointExposure, union } from "../src/analysis/exposure.js";
 import { explain, loadNight, reviewNight } from "../src/ledger/night.js";
 import { canonical, inspectEvidence, makeEdition, verifyEdition, writeNew } from "../src/ledger/issue.js";
+import { frameBytes } from "../src/wire/frames.js";
+import { StationCapture } from "../src/station/ingest.js";
 import { capture, close, encode, epoch, open, plan, sky, standard, streak, sync } from "./support.js";
 
 test("direction across north and calibrated time agree across two stations", () => {
@@ -60,6 +62,115 @@ test("transitive links without a third direct match remain under review", () => 
   assert.equal(report.groups.length, 1);
   assert.equal(report.groups[0].links.length, 2);
   assert.equal(report.groups[0].reason, "incomplete_links");
+});
+
+test("two copies of one delivery fill each other's damaged frames", () => {
+  const night = plan();
+  const whole = standard("Pine");
+  const syncTail = encode(sync(4, 10000), close(5));
+  const streakFrame = frameBytes(4, streak(3, 2000));
+  const streakStart = whole.length - syncTail.length - streakFrame.length;
+  // Copy A: the streak frame's CRC is damaged, everything else reads.
+  const broken = Buffer.from(streakFrame);
+  broken.writeUInt32BE((broken.readUInt32BE(broken.length - 5) ^ 1) >>> 0, broken.length - 5);
+  const front = Buffer.concat([whole.subarray(0, streakStart), broken, whole.subarray(streakStart + streakFrame.length)]);
+  // Copy B: readable through the streak, cut before the closing frame.
+  const back = whole.subarray(0, streakStart + streakFrame.length);
+  const stream = new StationCapture("Pine", night);
+  stream.pushCopy("front", front);
+  stream.pushCopy("back", back);
+  const merged = stream.finish();
+  assert.equal(merged.sameDelivery, true);
+  assert.equal(merged.complete, true);
+  assert.deepEqual(merged.accepted.map(entry => entry.record.seq), [1, 2, 3, 4, 5]);
+  // The streak byte range is the one the readable copy supplied.
+  assert.equal(merged.accepted[2].evidence.source, "back");
+  // Frame spans start on the delimiter shared with the previous frame; that
+  // byte is one before the frame body the encoder emits.
+  assert.equal(merged.accepted[2].evidence.span.from, streakStart);
+  const report = reviewNight(night, [merged, capture("Bluff", standard("Bluff", 2013, 1)), capture("West", standard("West"))]);
+  assert.equal(report.status, "ready");
+  assert.equal(report.counts.confirmed, 1);
+  // Read order cannot pick the winner: naming copies the other way around
+  // yields the same delivery and the same evidence.
+  const swapped = new StationCapture("Pine", night);
+  swapped.pushCopy("b", back);
+  swapped.pushCopy("a", front);
+  const other = swapped.finish();
+  assert.equal(other.complete, true);
+  assert.deepEqual(
+    other.accepted.map(entry => entry.evidence.span),
+    merged.accepted.map(entry => entry.evidence.span),
+  );
+});
+
+test("copies that disagree at one sequence never pick a winner by order", () => {
+  const night = plan();
+  const first = standard("Pine");
+  // Same delivery, but the streak payload differs while both CRCs are intact.
+  const second = encode(
+    open(), sync(1, 0), sky(2, 0, 10000), streak(3, 2000, "other"),
+    sync(4, 10000), close(5),
+  );
+  const stream = new StationCapture("Pine", night);
+  stream.pushCopy("a", first);
+  stream.pushCopy("b", second);
+  const merged = stream.finish();
+  assert.equal(merged.complete, false);
+  assert.equal(merged.accepted.some(entry => entry.record.seq === 3), false);
+  assert.ok(merged.faults.some(fault => fault.code === "copy_conflict" && fault.seq === 3));
+  // Reversing the copies cannot change the outcome.
+  const swapped = new StationCapture("Pine", night);
+  swapped.pushCopy("b", second);
+  swapped.pushCopy("a", first);
+  assert.deepEqual(swapped.finish().accepted, merged.accepted);
+});
+
+test("headerless or differently identified copies are never forced together", () => {
+  const night = plan();
+  const headless = standard("Pine").subarray(frameBytes(1, open()).length - 1);
+  const stream = new StationCapture("Pine", night);
+  stream.pushCopy("a", standard("Pine"));
+  stream.pushCopy("b", headless);
+  const merged = stream.finish();
+  assert.equal(merged.sameDelivery, false);
+  assert.equal(merged.complete, false);
+  assert.deepEqual(merged.accepted, []);
+  assert.ok(merged.faults.some(fault => fault.code === "copy_unconfirmed"));
+  // A copy that belongs to another station is refused by schema first; a copy
+  // of this station but another device is merged only if its header agrees.
+  const foreign = new StationCapture("Pine", night);
+  foreign.pushCopy("a", standard("Pine"));
+  foreign.pushCopy("b", standard("Bluff"));
+  const mismatch = foreign.finish();
+  assert.equal(mismatch.sameDelivery, false);
+  assert.equal(mismatch.complete, false);
+  assert.deepEqual(mismatch.accepted, []);
+  const review = reviewNight(night, [mismatch]);
+  assert.equal(review.status, "partial");
+  assert.throws(() => makeEdition(night, review), /all complete/);
+});
+
+test("half of a frame in one copy does not erase a gap the other copy cannot fill", () => {
+  const night = plan();
+  const whole = standard("Pine");
+  const tail = encode(sync(4, 10000), close(5));
+  const streakStart = whole.length - tail.length - frameBytes(4, streak(3, 2000)).length + 1;
+  // One copy ends inside the streak's opening delimiter; the other lost the
+  // streak to a checksum fault. Nothing supplies sequence 3.
+  const half = whole.subarray(0, streakStart + 2);
+  const other = Buffer.concat([
+    whole.subarray(0, streakStart - 1),
+    Buffer.from([0x7e, 1, 4, 0, 0x70]),
+    whole.subarray(streakStart + frameBytes(4, streak(3, 2000)).length - 1),
+  ]);
+  const stream = new StationCapture("Pine", night);
+  stream.pushCopy("a", half);
+  stream.pushCopy("b", other);
+  const merged = stream.finish();
+  assert.equal(merged.complete, false);
+  assert.equal(merged.accepted.some(entry => entry.record.seq === 3), false);
+  assert.ok(merged.faults.some(fault => fault.code === "sequence_gap" && fault.seq === 3));
 });
 
 test("refuse an issue when a station is absent or has a damaged final record", () => {

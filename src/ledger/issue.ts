@@ -34,7 +34,10 @@ export interface Edition {
 }
 
 export function makeEdition(plan: NightPlan, review: NightReview): Edition {
-  if (review.night !== plan.night || review.status !== "ready") {
+  // A partly merged delivery is not a complete one: refuse to publish a night
+  // that only some copies support, even if every sequence happens to be present.
+  if (review.night !== plan.night || review.status !== "ready"
+      || review.sources.some(source => !source.complete || !source.sameDelivery)) {
     throw new Error("publication requires all complete station captures for this night");
   }
   const payload: Omit<Edition, "digest"> = {
@@ -76,10 +79,15 @@ export function verifyEdition(raw: unknown, plan: NightPlan, review: NightReview
 }
 
 export async function inspectEvidence(ref: Evidence, inputs: CaptureInput[]): Promise<string> {
-  const source = inputs.find(item => item.station === ref.station);
+  // A station may have several copies; evidence names the exact file it came
+  // from, so the byte check must read that file rather than any copy.
+  const candidate = inputs.filter(item => item.station === ref.station);
+  const source = candidate.find(item => item.path === ref.source);
   if (!source) {
-    throw new Error("original capture not available for " + ref.station);
+    throw new Error("original capture not available for " + ref.station
+      + (candidate.length ? " at " + ref.source : ""));
   }
+
   const { from, to, sha256: expected } = ref.span;
   if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to <= from || to - from > 8300) {
     throw new Error("invalid evidence byte span");
